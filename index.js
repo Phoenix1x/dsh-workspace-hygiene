@@ -105,7 +105,7 @@ const DEFAULT_JUNK = [
 const POLICY_SOURCE = 'session-hygiene'
 
 /** 纪律文本的版本号。内容变化时递增，便于排查「模型看到的是哪版」。 */
-const POLICY_VERSION = 1
+const POLICY_VERSION = 2
 
 /**
  * 默认注入文本（占位符：`{{workspace}}`、`{{tmp}}`、`{{session}}`）。
@@ -155,6 +155,7 @@ const DEFAULT_POLICY = [
   '- 新会话创建：回收本工作区的孤儿临时目录，并真删超过保留期（默认 7 天）的暂存批次。',
   '- 兜底：带 `_scratch_` / `.scratch.` 标记的散落产物，满足年龄（默认 30 分钟）与体积（默认 256 MB）闸门时也会被回收。',
   '- 只软删除：判定结果一律移到 `.dsh-trash/<批次>/` 并写 `MANIFEST.md`（记原始相对路径与判定理由），超过保留期才真删；误判可在窗口期内移回。',
+  '- 例外：空目录没有可还原的内容，回收时就地删掉，不进 `.dsh-trash`；`.dsh-tmp` 根下的散落文件也按孤儿回收。',
   '- 还原：先 `Get-ChildItem .dsh-trash -Recurse -Filter MANIFEST.md` 看清单，再把文件从 `.dsh-trash/<批次>/` 移回工作区。',
   '</system-reminder>',
 ].join('\n')
@@ -319,6 +320,107 @@ function measure(target) {
     }
   }
   return { bytes, files }
+}
+
+/**
+ * 判断一棵目录树里**有没有任何文件**（含不可安全删除的条目）。
+ *
+ * 只用于「能不能整棵删掉」的前置判断，因此把任何不确定性都判成"非空"：
+ * 读不了的目录、重解析点、`excludeDirs` 命中的名字，全都视为有内容。
+ * @param dir - 目录绝对路径。
+ * @param excludeDirs - 视为「有内容」的目录名集合。
+ * @returns 整树只有空目录且都可删时为 true。
+ */
+function isEmptyTree(dir, excludeDirs) {
+  let entries
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  for (const entry of entries) {
+    if (isReparsePoint(entry)) return false
+    if (!entry.isDirectory()) return false
+    if (excludeDirs !== undefined && excludeDirs.has(entry.name)) return false
+    if (!isEmptyTree(path.join(dir, entry.name), excludeDirs)) return false
+  }
+  return true
+}
+
+/**
+ * 删除一棵「整树不含任何文件」的目录（含自身）。
+ *
+ * 为什么不直接用 `fs.rmdirSync`：它只能删**完全为空**的单层目录，遇到嵌套
+ * 空壳（`a/b/c` 三层都没有文件）会以 ENOTEMPTY 失败。旧逻辑据此直接放弃，
+ * 于是 `.dsh-tmp` 里永久残留一棵棵空目录树——这正是「很多空文件夹」的主因。
+ *
+ * 空目录没有可还原的内容，因此**不进暂存区**，就地删掉：往 `.dsh-trash`
+ * 搬空目录只会把垃圾从一个地方挪到另一个地方。
+ * @param dir - 目录绝对路径。
+ * @param excludeDirs - 视为「有内容」的目录名集合。
+ * @returns 是否删除。
+ */
+function dropEmptyTree(dir, excludeDirs) {
+  if (!isEmptyTree(dir, excludeDirs)) return false
+  try {
+    fs.rmSync(dir, { recursive: true, force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 自底向上删掉 `dir` 内部变空的子目录（**保留 `dir` 自身**）。
+ *
+ * 用于活跃会话的临时区：条目被暂存后，原来装着它们的父目录可能变空，
+ * 但会话目录本身必须留着——`DSH_TMP` 指向它，删掉会让后续 shell 写文件失败。
+ * @param dir - 目录绝对路径。
+ * @param options - `olderThan` 年龄闸门（只删比它旧的空目录，保护本轮刚建的
+ *   目录）；`excludeDirs` 不进入也不删除的目录名集合。
+ * @returns 删除的目录数，以及 `dir` 自身当前是否已空。
+ */
+function pruneEmptyDirs(dir, options = {}) {
+  const { olderThan = undefined, excludeDirs = undefined } = options
+  let removed = 0
+
+  /** 递归清空 `current` 的空子目录；返回 `current` 是否已无可保留内容。 */
+  function walk(current) {
+    let entries
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true })
+    } catch {
+      return false
+    }
+    let empty = true
+    for (const entry of entries) {
+      if (isReparsePoint(entry)) { empty = false; continue }
+      if (!entry.isDirectory()) { empty = false; continue }
+      if (excludeDirs !== undefined && excludeDirs.has(entry.name)) { empty = false; continue }
+      const full = path.join(current, entry.name)
+      if (!walk(full)) { empty = false; continue }
+      // 子目录已清空。年龄闸门放在删除前：本轮刚 `mkdir` 的空目录可能是
+      // agent 下一轮要写入的目标，这时删掉会让它写文件失败。
+      if (olderThan !== undefined) {
+        try {
+          if (fs.statSync(full).mtimeMs >= olderThan) { empty = false; continue }
+        } catch {
+          empty = false
+          continue
+        }
+      }
+      try {
+        fs.rmdirSync(full)
+        removed += 1
+      } catch {
+        empty = false
+      }
+    }
+    return empty
+  }
+
+  const empty = walk(dir)
+  return { empty, removed }
 }
 
 /** 人类可读体积。 */
@@ -512,7 +614,11 @@ export function apply(ctx, rawConfig) {
     const sessionId = sessionIdOf(session)
     const root = rootOf(session)
     track(root, sessionId, true)
-    if (sessionId !== undefined) ensureDir(path.join(root, config.tmpDirName, sessionId))
+    // 拿不到会话 id 时不认识这个会话，`root` 很可能只是进程 cwd 的兜底值。
+    // 此时再去做工作区级回收，等于拿进程目录当工作区扫——不认识的会话，
+    // 什么都不动才安全。
+    if (sessionId === undefined) return
+    ensureDir(path.join(root, config.tmpDirName, sessionId))
     void purgeExpired(root)
     // 孤儿回收：此刻 liveByWorkspace 刚登记新会话，仍在集合里的都是活着的，
     // 其余 `.dsh-tmp/<id>` 就是上一次进程被强杀/断电时留下的。这是唯一不依赖
@@ -524,6 +630,9 @@ export function apply(ctx, rawConfig) {
     const sessionId = sessionIdOf(session)
     const root = rootOf(session)
     track(root, sessionId, false)
+    if (sessionId === undefined) return
+    // 会话已经结束，它的清扫基准线没有保留价值，别再让这张表随进程一起长大。
+    lastSweepBySession.delete(sessionId)
     // `session/disposed` 是同步 emit：重活推到下一微任务，绝不阻塞 teardown。
     void Promise.resolve().then(() => runSweep(root, sessionId))
   }))
@@ -570,6 +679,7 @@ export function apply(ctx, rawConfig) {
       collectOrphanTmp(cwd, items, batchDir)
       if (config.quarantineJunk) collectJunk(cwd, items, skipped, batchDir)
       stageItems(cwd, batch, batchDir, items, skipped)
+      tidyTmpRoot(cwd)
     } catch (error) {
       // 清理出错绝不能伤害会话。
       logger.warn(`[session-hygiene] 回收失败：${String((error && error.message) || error)}`)
@@ -600,7 +710,9 @@ export function apply(ctx, rawConfig) {
       return
     }
     try {
-      ensureDir(path.join(cwd, config.reportDirName))
+      // 清单写在批次目录里，`reportDirName` 下从来没有任何文件。旧逻辑每次都
+      // 在这里 `ensureDir(reportDir)`，等于每次回收都在工作区新建一个空目录——
+      // 只增不写，纯垃圾。这里不再创建它；`purgeExpired` 仍会顺手收掉历史遗留。
       fs.writeFileSync(path.join(batchDir, 'MANIFEST.md'), buildManifest(batch, staged, skipped), 'utf8')
     } catch { /* 清单失败不影响暂存结果 */ }
     logger.info(`[session-hygiene] 本次暂存 ${staged.length} 项 → ${path.join(batchDir, 'MANIFEST.md')}`)
@@ -644,6 +756,10 @@ export function apply(ctx, rawConfig) {
         }
         if (stats.mtimeMs >= olderThan) continue
         const isDirectory = entry.isDirectory()
+        // 空目录树没有可还原的内容，就地删掉而不是搬进暂存区——旧逻辑把它当
+        // 普通条目整体 rename 过去，结果只是把空目录从 `.dsh-tmp` 挪到
+        // `.dsh-trash`，会话目录里依旧层层空壳。
+        if (isDirectory && dropEmptyTree(absolute, ignoreDirs)) continue
         const bytes = isDirectory ? measure(absolute).bytes : stats.size
         if (config.maxAutoBytes > 0 && bytes > config.maxAutoBytes) continue
         const relative = `${config.tmpDirName}/${sessionId}/${entry.name}`
@@ -657,6 +773,11 @@ export function apply(ctx, rawConfig) {
         })
       }
       stageItems(cwd, batch, batchDir, items, [])
+      // 条目被搬走后会留下空的父目录。只清本会话目录内部，**不删会话目录本身**：
+      // `DSH_TMP` 指着它，删掉会让本会话后续的 shell 写入直接失败。
+      const pruned = pruneEmptyDirs(dir, { olderThan, excludeDirs: ignoreDirs })
+      if (pruned.removed > 0) logger.info(`[session-hygiene] 清掉 ${pruned.removed} 个空目录：${dir}`)
+      ensureDir(dir)
     } catch (error) {
       logger.warn(`[session-hygiene] 会话临时区清扫失败：${String((error && error.message) || error)}`)
     }
@@ -695,16 +816,17 @@ export function apply(ctx, rawConfig) {
       const now = Date.now()
       for (const entry of entries) {
         if (items.length >= MAX_ITEMS) break
-        if (!entry.isDirectory() || isReparsePoint(entry)) continue
+        if (isReparsePoint(entry)) continue
         if (live.has(entry.name)) continue
         const absolute = path.join(dir, entry.name)
+        const isDirectory = entry.isDirectory()
         let stats
         try {
           stats = fs.statSync(absolute)
         } catch {
           continue
         }
-        // 年龄闸门：太新的目录可能正是本进程刚创建的，留给下一次再收。
+        // 年龄闸门：太新的条目可能正是本进程刚创建的，留给下一次再收。
         if (now - stats.mtimeMs < config.ageThresholdMs) {
           skipped.push({
             from: `${config.tmpDirName}/${entry.name}`,
@@ -712,11 +834,24 @@ export function apply(ctx, rawConfig) {
           })
           continue
         }
-        const measured = measure(absolute)
-        if (measured.files === 0) {
-          try { fs.rmdirSync(absolute) } catch { /* 非空或不存在 */ }
+        if (!isDirectory) {
+          // 会话区是子目录，`.dsh-tmp` 根下的散落文件不属于任何会话，一并回收。
+          const relative = `${config.tmpDirName}/${entry.name}`
+          items.push({
+            absolute,
+            from: relative,
+            to: path.join(batchDir, relative),
+            bytes: stats.size,
+            kind: '文件',
+            reason: '散落在临时区根目录，不属于任何会话',
+          })
           continue
         }
+        // 整树无文件的空壳直接删：没有可还原的内容，也不该占着 `.dsh-tmp`。
+        // 这里用递归判定 + 整树删除，取代旧逻辑里删不掉嵌套空壳的单层 rmdir。
+        if (dropEmptyTree(absolute, ignoreDirs)) continue
+
+        const measured = measure(absolute)
         if (config.maxAutoBytes > 0 && measured.bytes > config.maxAutoBytes) {
           skipped.push({
             from: `${config.tmpDirName}/${entry.name}`,
@@ -738,12 +873,13 @@ export function apply(ctx, rawConfig) {
       // 根目录里带 `_scratch_` 标记的产物在「进程不重启 + 会话不释放」时永远收不到。
       if (config.quarantineJunk) collectJunk(cwd, items, skipped, batchDir)
       stageItems(cwd, batch, batchDir, items, skipped)
+      tidyTmpRoot(cwd)
     } catch (error) {
       logger.warn(`[session-hygiene] 孤儿临时区回收失败：${String((error && error.message) || error)}`)
     }
   }
 
-  /** `.dsh-tmp/<sessionId>` 中已不活跃的会话目录 → 暂存。 */
+  /** `.dsh-tmp` 下已不活跃的会话目录与散落文件 → 暂存；空壳目录就地删。 */
   function collectOrphanTmp(cwd, items, batchDir) {
     const dir = path.join(cwd, config.tmpDirName)
     let entries
@@ -755,15 +891,35 @@ export function apply(ctx, rawConfig) {
     const live = liveByWorkspace.get(cwd) ?? new Set()
     for (const entry of entries) {
       if (items.length >= MAX_ITEMS) return
-      if (!entry.isDirectory() || isReparsePoint(entry)) continue
+      if (isReparsePoint(entry)) continue
       if (live.has(entry.name)) continue
       const absolute = path.join(dir, entry.name)
-      const stats = measure(absolute)
-      if (stats.files === 0) {
-        // 空目录直接收掉，不值得进清单。
-        try { fs.rmdirSync(absolute) } catch { /* 忽略 */ }
+
+      if (!entry.isDirectory()) {
+        // 会话区是子目录，`.dsh-tmp` 根下的散落文件不属于任何会话，一并回收。
+        let size = 0
+        try {
+          size = fs.statSync(absolute).size
+        } catch {
+          continue
+        }
+        const relative = `${config.tmpDirName}/${entry.name}`
+        items.push({
+          absolute,
+          from: relative,
+          to: path.join(batchDir, relative),
+          bytes: size,
+          kind: '文件',
+          reason: '散落在临时区根目录，不属于任何会话',
+        })
         continue
       }
+
+      // 整树无文件的空壳直接删掉：它没有可还原的内容，而且单层 `rmdirSync`
+      // 删不掉嵌套空壳，旧逻辑会让这种目录永久卡在 `.dsh-tmp` 里。
+      if (dropEmptyTree(absolute, ignoreDirs)) continue
+
+      const stats = measure(absolute)
       const relative = `${config.tmpDirName}/${entry.name}`
       items.push({
         absolute,
@@ -774,6 +930,19 @@ export function apply(ctx, rawConfig) {
         reason: '会话已结束，临时区可回收',
       })
     }
+  }
+
+  /**
+   * 若 `.dsh-tmp` 已空且本工作区没有活跃会话，就连这个空壳一起收掉。
+   *
+   * 只做 `rmdirSync`（目录非空即失败），所以天然安全；下次 `session/created`
+   * 会重新创建。有活跃会话时绝不动它——`DSH_TMP` 正指着里面。
+   * @param cwd - 工作区根（已 resolve）。
+   */
+  function tidyTmpRoot(cwd) {
+    const live = liveByWorkspace.get(cwd)
+    if (live !== undefined && live.size > 0) return
+    try { fs.rmdirSync(path.join(cwd, config.tmpDirName)) } catch { /* 非空或不存在 */ }
   }
 
   /**
@@ -837,6 +1006,8 @@ export function apply(ctx, rawConfig) {
         skipped.push({ from: relative, reason: `过新：${(ageMs / 60000).toFixed(1)} 分钟 < 阈值 ${(config.ageThresholdMs / 60000).toFixed(0)} 分钟` })
         return
       }
+      // 空目录（比如空的 `build/`）没有可还原的内容，直接删，不进暂存区。
+      if (isDirectory && dropEmptyTree(absolute, ignoreDirs)) return
       const size = isDirectory ? measure(absolute).bytes : stats.size
       if (config.maxAutoBytes > 0 && size > config.maxAutoBytes) {
         skipped.push({ from: relative, reason: `过大：${human(size)} > ${human(config.maxAutoBytes)}` })

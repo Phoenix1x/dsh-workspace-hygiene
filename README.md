@@ -25,7 +25,8 @@ agent 执行任务时会在工作区根目录散落大量临时文件——验�
 1. 给模型 shell 注入 `DSH_TMP`（= `<工作区>/.dsh-tmp/<会话 id>`）与 `DSH_WORKSPACE`。
 2. 每个会话的第一次真正请求里折入一条临时文件纪律消息（每会话一次）。
 3. 会话释放时，把 `.dsh-tmp/` 下**已结束会话**的目录移入 `.dsh-trash/<批次>/`；
-   超过保留期的暂存批次真删。
+   超过保留期的暂存批次真删。空目录没有可还原的内容，就地删掉——包括整树
+   不含任何文件的嵌套空壳，不留空文件夹。
 4. 兜底：仅当命中**严格闭集模式**、路径位于工作区、且体积与年龄达标时，才移入暂存。
    绝不硬删，永远可还原。
 5. 每次回收写 `MANIFEST.md` 清单，供 agent 读取后呈现给用户。
@@ -71,7 +72,7 @@ plugin_manager remove_bundle → dsh-workspace-hygiene
 |---|---|---|
 | `tmpDirName` | `.dsh-tmp` | 会话私有临时目录名 |
 | `trashDirName` | `.dsh-trash` | 软删除暂存区名 |
-| `reportDirName` | `.dsh-hygiene` | 清单目录名 |
+| `reportDirName` | `.dsh-hygiene` | 历史遗留清单目录名；清单现在写在批次目录里，不再创建此目录（保留字段用于忽略并清理旧版本残留） |
 | `maxAutoBytes` | 256 MB | 单项自动回收的体积上限 |
 | `ageThresholdMs` | 30 分钟 | 兜底规则要求的最小文件年龄 |
 | `trashRetentionMs` | 7 天 | 暂存项真删前的保留期 |
@@ -82,7 +83,7 @@ plugin_manager remove_bundle → dsh-workspace-hygiene
 | `junk` | 见文件 | 可回收的严格闭集：不在列表里的文件永不回收 |
 
 **根目录无需配置**：插件按每个会话自己的 `cwd` 决定根，因此在多个工作区并行
-使用时各自独立。`.dsh-tmp`、`.dsh-trash`、`.dsh-hygiene` 都落在该会话的工作目录下。
+使用时各自独立。`.dsh-tmp`、`.dsh-trash` 都落在该会话的工作目录下。
 
 > 注意由此带来的后果：工作区里**每个**含 `.dsh-tmp` 的子目录都会被独立治理。
 > 例如工作区 `<ws>` 下同时存在 `<ws>/.dsh-tmp/` 与 `<ws>/子项目/.dsh-tmp/` 两个根，
@@ -117,6 +118,11 @@ user 角色消息（`source.kind = 'session-hygiene'`，用 `<system-reminder>` 
 
 所以任何一次误判都是可还原的：把文件从 `.dsh-trash/<批次>/` 移回工作区即可。
 
+**唯一的例外是空目录**：空目录没有可还原的内容，回收时就地删掉，不搬进暂存区。
+其中包括「整树不含任何文件」的嵌套空壳（`a/b/c` 三层全空）——这类目录用单层
+`rmdir` 删不掉，旧版本会让它们永久卡在 `.dsh-tmp` 里。活跃会话的临时目录本身
+永远保留（`DSH_TMP` 指着它）；只有所有会话都结束后，空的 `.dsh-tmp` 才会被收掉。
+
 ## 四层防护，防止误删成果
 
 | 层 | 机制 | 作用 |
@@ -149,10 +155,10 @@ user 角色消息（`source.kind = 'session-hygiene'`，用 `<system-reminder>` 
 
 | 时机 | 做什么 |
 |---|---|
-| `session/created` | 建本会话临时目录；回收该工作区的孤儿临时目录；对过期暂存批次执行真删 |
+| `session/created` | 建本会话临时目录；回收该工作区的孤儿临时目录（含空壳目录与散落文件）；对过期暂存批次执行真删 |
 | `agent/pre-step` | 本会话首次真正请求时折入纪律消息（之后不再注入） |
-| `agent/turn-stopping` | 清理本会话临时区里**早于上一轮结束时刻**的条目（本轮刚写的保留） |
-| `session/disposed` | 再清一次作补充 |
+| `agent/turn-stopping` | 清理本会话临时区里**早于上一轮结束时刻**的条目（本轮刚写的保留），并删掉因此变空的子目录 |
+| `session/disposed` | 再清一次作补充；临时区清空后连 `.dsh-tmp` 空壳一起收掉 |
 
 三段叠加的原因：`session/disposed` 在进程长期不重启时**可能根本不派发**，
 只挂在它上面的清理等于把全部效果押在一个可能不来的信号上。
@@ -165,13 +171,13 @@ user 角色消息（`source.kind = 'session-hygiene'`，用 `<system-reminder>` 
 
 ```bash
 node test/smoke.mjs       # 契约冒烟，29 项
-node test/sweeptest.mjs   # 回收逻辑集成，9 项
+node test/sweeptest.mjs   # 回收逻辑集成，19 项
 ```
 
 | 脚本 | 覆盖 |
 |---|---|
 | `smoke.mjs` | 模块可加载、`apply` 不抛、注册两变量、`resolve` 纯计算、`workingDirectory` 优先级与回退、四个事件已挂接、监听器异常不外泄、兼容 `session.id` getter；约定下发：注入一次、位置在已领取批次之后、恢复会话不重复注入、拒绝步不注入、`next()` 异常上抛、`policyEnabled:false` 关闭、`policyText` 与占位符 |
-| `sweeptest.mjs` | 显式标记被回收、旧宽泛规则不再命中、白名单保护、孤儿目录回收、活跃会话不回收、批次与 MANIFEST、`turn-stopping` 只清旧产物 |
+| `sweeptest.mjs` | 显式标记被回收、旧宽泛规则不再命中、白名单保护、孤儿目录回收、活跃会话不回收、批次与 MANIFEST、`turn-stopping` 只清旧产物、整树无文件的空壳目录被递归删掉、临时区根下散落文件被回收、不再留下空的 `.dsh-hygiene`、清理后变空的子目录被删而会话目录保留、本轮新建的空目录不被误删、临时区空了连 `.dsh-tmp` 一起收掉 |
 
 改完插件代码请两个都跑一遍。
 
@@ -209,6 +215,10 @@ node test/sweeptest.mjs   # 回收逻辑集成，9 项
    那条消息仍留在里面；新会话不再注入。
 7. **纪律文本占一次性 token**。默认模板约 2 KB，每个会话付一次；
    嫌长就关掉 `policyEnabled`，或把 `policyText` 改成更短的版本。
+8. **空目录回收同样受年龄闸门约束**。刚结束的会话（默认 30 分钟内）留下的空目录
+   要等下一次孤儿扫描才清。这是刻意的：agent 本轮刚 `mkdir` 的空目录可能是下一轮
+   要写入的目标，不能当垃圾删掉。活跃会话自己的临时目录始终保留；只有在所有会话
+   都结束、临时区确实空了之后，`.dsh-tmp` 这个空壳才会被收掉。
 
 ## 还原被回收的文件
 

@@ -23,7 +23,8 @@
         tmpDirName: '.dsh-tmp'
         # 软删除暂存区。文件先移到这里，超过保留期才真删。
         trashDirName: '.dsh-trash'
-        # 清单目录。
+        # 历史遗留清单目录名（兼容旧版本用）。清单现在写在 `.dsh-trash/<批次>/MANIFEST.md`，
+        # 本插件不再创建这个目录；保留配置项只用于忽略并顺手清理旧版本留下的空目录。
         reportDirName: '.dsh-hygiene'
         # 暂存项真删前的保留期（7 天）。误删可在这个窗口内还原。
         trashRetentionMs: 604800000
