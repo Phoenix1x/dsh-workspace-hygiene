@@ -1,0 +1,17 @@
+# 依赖
+node_modules/
+
+# 插件在运行期生成的产物（随工作区产生，不属于源码）
+.dsh-tmp/
+.dsh-trash/
+.dsh-hygiene/
+
+# 本地未发布的归档与开发记录
+legacy/
+profile-backup/
+SUMMARY.md
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.log

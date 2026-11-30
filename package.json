@@ -1,0 +1,41 @@
+{
+  "name": "dsh-workspace-hygiene",
+  "version": "0.3.0",
+  "description": "DSH 工作区临时文件卫生插件：向每个会话下发临时文件纪律、注入 DSH_TMP，并以只软删除的方式回收临时区与散落产物",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "workspace",
+    "hygiene",
+    "cleanup",
+    "temp-files"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Phoenix1x/dsh-workspace-hygiene.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Phoenix1x/dsh-workspace-hygiene/issues"
+  },
+  "homepage": "https://github.com/Phoenix1x/dsh-workspace-hygiene#readme",
+  "engines": {
+    "node": ">=18"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

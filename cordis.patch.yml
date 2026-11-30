@@ -1,0 +1,95 @@
+# dsh-workspace-hygiene 的 loader 补丁：把工作区清理插件插入 profile。
+#
+# 插件完整承载「工作区清理」功能，分两半：
+#   1. 约定：把临时文件纪律（落点、标记、收尾自查、临时根、回收机制）作为一条
+#      <system-reminder> 注入每个会话；不再依赖工作区里的 AGENTS.md。
+#   2. 机制：注入 DSH_TMP / DSH_WORKSPACE、回收临时区与散落产物、只软删除。
+#
+# 通过 `plugin_manager` 的 `install_bundle` 安装本包目录（绝对路径）后生效。
+#
+# `name` 用包名（与本目录 package.json 的 name 一致），由 loader 从 profile 的
+# node_modules 解析——`install_bundle` 会把它装进去。
+- insert:
+    - id: session-hygiene
+      name: 'dsh-workspace-hygiene'
+      config:
+        # 根目录按**每个会话自己的 cwd** 取，无需配置——同一进程里不同会话
+        # 可以在不同工作区，写死一个路径会导致张冠李戴。
+        #
+        # 注意由此带来的后果：工作区里每个含 `.dsh-tmp` 的子目录都会被**独立治理**。
+        # 例如工作区 `<ws>` 下同时存在 `<ws>\.dsh-tmp\` 与
+        # `<ws>\子项目\.dsh-tmp\` 两个根，`.dsh-trash` 也各在各的目录下。
+        # 会话私有临时目录：一切临时产物都该写这里。
+        tmpDirName: '.dsh-tmp'
+        # 软删除暂存区。文件先移到这里，超过保留期才真删。
+        trashDirName: '.dsh-trash'
+        # 清单目录。
+        reportDirName: '.dsh-hygiene'
+        # 暂存项真删前的保留期（7 天）。误删可在这个窗口内还原。
+        trashRetentionMs: 604800000
+        # 兜底规则要求的最小文件年龄（30 分钟），避免动到正在写入的产物。
+        ageThresholdMs: 1800000
+        # 单个自动回收项的体积上限（256 MB），超过只列报告不动手。
+        maxAutoBytes: 268435456
+        # 是否启用根目录严格白名单兜底回收。
+        quarantineJunk: true
+        # 约定下发：把临时文件纪律作为一条 <system-reminder> 注入每个会话，
+        # 每个会话只注入一次（进会话历史，可回放、可压缩）。
+        # 纪律文本随插件走，不再依赖工作区里的 AGENTS.md；换工作区自动生效。
+        policyEnabled: true
+        # 自定义纪律文本（留空 = 用插件内置的默认模板）。
+        # 支持占位符：{{workspace}} 会话工作目录 / {{tmp}} 会话临时目录 / {{session}} 会话 id
+        policyText: ''
+        # 白名单：命中则永不回收，连报告都不列。
+        # 这是保护成果文件的主要手段，请按你的工作区习惯扩充。
+        keep:
+          - 'AGENTS.md'
+          - 'AGENTS.local.md'
+          - 'README*'
+          - 'LICENSE*'
+          - '*.md'
+          - '*.txt'
+          - '*.json'
+          - '*.json5'
+          - '*.yml'
+          - '*.yaml'
+          - '*.toml'
+          - '*.png'
+          - '*.jpg'
+          - '*.jpeg'
+          - '*.webp'
+          - '*.svg'
+          - '*.gif'
+          - '*.docx'
+          - '*.xlsx'
+          - '*.pptx'
+          - '*.pdf'
+        # 可回收模式（严格闭集）：不在这个列表里的文件永远不会被回收。
+        #
+        # 判定临时产物不靠猜文件名，靠**显式标记**：
+        #   · `_scratch_` 前缀（如 _scratch_验证配置.ps1）
+        #   · `.scratch.` 中缀（如 out.scratch.json）
+        # 早期用过的 `测试*` / `验证*` / `verify_*` 已移除——它们既漏掉
+        # `修正配置2.js`、`复现重复.js` 这类真实的一次性脚本，又容易误伤。
+        junk:
+          - '.dsh-write-test.*'
+          - '_scratch_*'
+          - '*.scratch.*'
+          - '*.tmp'
+          - '*.temp'
+          - '*.bak'
+          - '*.orig'
+          - '*.rej'
+          - '*.log'
+          - '**/__pycache__/**'
+          - '.npm-cache/**'
+          - '.pnpm-store/**'
+          - '**/build/**'
+          - '**/dist/**'
+          - '**/target/**'
+          - '**/out/**'
+          - '**/.preview/**'
+          - '**/.hvigor/**'
+          - '**/oh_modules/**'
+          - '**/.gradle/**'
+          - '**/*.tsbuildinfo'
