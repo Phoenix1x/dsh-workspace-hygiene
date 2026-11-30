@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Phoenix1x/dsh-workspace-hygiene/main/assets/icon.png" width="96" alt="插件图标">
+</p>
+
 # dsh-workspace-hygiene
 
 > DSH 工作区临时文件卫生插件：让「临时产物放哪、谁来收、怎么收」有唯一答案。
@@ -6,6 +10,8 @@
 也不靠人记得清理。判定结果一律先软删除，随时可还原。
 
 ## 解决什么问题
+
+<img src="https://raw.githubusercontent.com/Phoenix1x/dsh-workspace-hygiene/main/assets/screenshots/01-temp-and-trash.png" alt="回收前后：临时残留被移进 .dsh-trash，原始相对路径记在 MANIFEST.md 里" width="820">
 
 agent 执行任务时会在工作区根目录散落大量临时文件——验证脚本、测试脚本、截图、
 下载的文档、安装包、构建产物——任务结束后无人清理，目录持续堆积。
@@ -125,6 +131,8 @@ user 角色消息（`source.kind = 'session-hygiene'`，用 `<system-reminder>` 
 
 ## 四层防护，防止误删成果
 
+<img src="https://raw.githubusercontent.com/Phoenix1x/dsh-workspace-hygiene/main/assets/screenshots/02-four-layers.png" alt="四层防护：严格闭集、keep 白名单、年龄与体积闸门、只软删除" width="820">
+
 | 层 | 机制 | 作用 |
 |---|---|---|
 | 1 | `keep` 白名单 | 命中则**连报告都不列**，彻底不碰。默认含 `*.md` / `*.txt` / `*.json` / `*.png` 等 |
@@ -170,7 +178,7 @@ user 角色消息（`source.kind = 'session-hygiene'`，用 `<system-reminder>` 
 （测试目录建在系统临时目录，跑完自删）：
 
 ```bash
-node test/smoke.mjs       # 契约冒烟，29 项
+node test/smoke.mjs       # 契约冒烟，27 项
 node test/sweeptest.mjs   # 回收逻辑集成，19 项
 ```
 
